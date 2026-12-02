@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { 
   Boxes, 
   AlertTriangle, 
@@ -9,23 +9,34 @@ import {
   History, 
   ArrowUpRight, 
   Package, 
-  Edit3
+  Edit3,
+  RotateCcw,
+  X
 } from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import { useAuth } from '../context/AuthContext';
-import { Product, ROLE_PERMISSIONS } from '../types/store';
+import { Product, Return, ROLE_PERMISSIONS } from '../types/store';
 import { StockAdjustModal } from '../components/StockAdjustModal';
 import { formatCurrency, resolveCurrencySymbol } from '../utils/currency';
 
 export const InventoryView: React.FC = () => {
-  const { products, categories, stockLogs, settings } = useStore();
-  const { role } = useAuth();
+  const { products, categories, stockLogs, returns, settings } = useStore();
+  const { role, isAuthorizedAdmin } = useAuth();
   const rolePerm = ROLE_PERMISSIONS[role];
+  const canViewReturnSummary = role === 'admin' && isAuthorizedAdmin;
 
-  const [activeTab, setActiveTab] = useState<'all' | 'low' | 'out' | 'healthy' | 'logs'>('all');
+  const [activeTab, setActiveTab] = useState<'all' | 'low' | 'out' | 'healthy' | 'logs' | 'returns'>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [returnSearchQuery, setReturnSearchQuery] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [selectedProductForAdjust, setSelectedProductForAdjust] = useState<Product | null>(null);
+  const [selectedProductForReturns, setSelectedProductForReturns] = useState<Product | null>(null);
+
+  useEffect(() => {
+    if (!canViewReturnSummary && activeTab === 'returns') {
+      setActiveTab('all');
+    }
+  }, [canViewReturnSummary, activeTab]);
 
   const currency = resolveCurrencySymbol(settings.currencySymbol);
 
@@ -34,6 +45,105 @@ export const InventoryView: React.FC = () => {
   const lowStockProducts = useMemo(() => products.filter(p => p.stock > 0 && p.stock <= p.minStockAlert), [products]);
   const healthyStockProducts = useMemo(() => products.filter(p => p.stock > p.minStockAlert), [products]);
   const totalUnits = useMemo(() => products.reduce((acc, p) => acc + p.stock, 0), [products]);
+
+  // Deduplicated return transactions from Firestore
+  const uniqueReturns = useMemo(() => {
+    const map = new Map<string, Return>();
+    for (const ret of returns) {
+      if (ret?.id && !map.has(ret.id)) {
+        map.set(ret.id, ret);
+      }
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+    );
+  }, [returns]);
+
+  // Only count successfully completed return & refund transactions
+  const completedReturns = useMemo(() => {
+    return uniqueReturns.filter((ret) => {
+      const status = (ret.refundStatus || 'completed').toString().trim().toLowerCase();
+      return status === 'completed';
+    });
+  }, [uniqueReturns]);
+
+  const totalCompletedRefundAmount = useMemo(
+    () => completedReturns.reduce((acc, ret) => acc + Math.abs(Number(ret.totalRefund || 0)), 0),
+    [completedReturns]
+  );
+
+  const returnHistoryRows = useMemo(() => {
+    const rows: Array<{
+      rowKey: string;
+      returnId: string;
+      returnNumber: string;
+      productName: string;
+      returnDate: string;
+      quantity: number;
+      restockStock?: boolean;
+      refundAmount: number;
+      customerName: string;
+      saleNumber: string;
+      refundStatus: 'completed' | 'failed' | 'cancelled';
+    }> = [];
+
+    for (const ret of uniqueReturns) {
+      const rawStatus = (ret.refundStatus || 'completed').toString().trim().toLowerCase();
+      const normalizedStatus: 'completed' | 'failed' | 'cancelled' =
+        rawStatus === 'failed'
+          ? 'failed'
+          : rawStatus === 'cancelled' || rawStatus === 'canceled'
+          ? 'cancelled'
+          : 'completed';
+
+      if (Array.isArray(ret.items) && ret.items.length > 0) {
+        ret.items.forEach((item, idx) => {
+          const qty = Number(item.quantity || 0);
+          const unitRefund = Number(item.refundUnitPrice || 0);
+          rows.push({
+            rowKey: `${ret.id}-${item.productId || idx}-${idx}`,
+            returnId: ret.id,
+            returnNumber: ret.returnNumber,
+            productName: item.productName || 'Unknown Product',
+            returnDate: ret.createdAt,
+            quantity: qty,
+            restockStock: item.restockStock,
+            refundAmount: Number((qty * unitRefund).toFixed(2)),
+            customerName: ret.customerName || 'Walk-in',
+            saleNumber: ret.saleNumber || 'N/A',
+            refundStatus: normalizedStatus,
+          });
+        });
+      } else {
+        rows.push({
+          rowKey: `${ret.id}-summary`,
+          returnId: ret.id,
+          returnNumber: ret.returnNumber,
+          productName: 'Returned Item',
+          returnDate: ret.createdAt,
+          quantity: 1,
+          refundAmount: Number(ret.totalRefund || 0),
+          customerName: ret.customerName || 'Walk-in',
+          saleNumber: ret.saleNumber || 'N/A',
+          refundStatus: normalizedStatus,
+        });
+      }
+    }
+
+    return rows;
+  }, [uniqueReturns]);
+
+  const filteredReturnHistoryRows = useMemo(() => {
+    const q = returnSearchQuery.toLowerCase().trim();
+    if (!q) return returnHistoryRows;
+    return returnHistoryRows.filter(
+      (row) =>
+        row.productName.toLowerCase().includes(q) ||
+        row.customerName.toLowerCase().includes(q) ||
+        row.saleNumber.toLowerCase().includes(q) ||
+        row.returnNumber.toLowerCase().includes(q)
+    );
+  }, [returnHistoryRows, returnSearchQuery]);
 
   // Filtered by search and category
   const displayedProducts = useMemo(() => {
@@ -66,8 +176,8 @@ export const InventoryView: React.FC = () => {
         </div>
       </div>
 
-      {/* 4 Summary Stat Cards */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      {/* Summary Stat Cards */}
+      <div className={`grid gap-3 ${canViewReturnSummary ? 'grid-cols-2 sm:grid-cols-3 lg:grid-cols-5' : 'grid-cols-2 lg:grid-cols-4'}`}>
         <div 
           onClick={() => setActiveTab('all')}
           className={`p-4 rounded-2xl border transition cursor-pointer ${
@@ -131,11 +241,39 @@ export const InventoryView: React.FC = () => {
           <div className="text-2xl font-bold text-rose-400 font-mono">{outOfStockProducts.length}</div>
           <span className="text-[11px] text-slate-400 font-medium">Zero Inventory Units</span>
         </div>
+
+        {canViewReturnSummary && (
+          <div
+            onClick={() => setActiveTab('returns')}
+            role="button"
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                setActiveTab('returns');
+              }
+            }}
+            className={`p-4 rounded-2xl border transition cursor-pointer col-span-2 sm:col-span-1 ${
+              activeTab === 'returns'
+                ? 'bg-slate-800/90 border-cyan-500 shadow-md shadow-cyan-500/10'
+                : 'bg-slate-900 border-slate-800 hover:bg-slate-800/60'
+            }`}
+          >
+            <div className="flex justify-between items-center mb-1 text-cyan-400">
+              <span className="text-[11px] uppercase font-semibold">RETURN &amp; REFUND</span>
+              <RotateCcw className="w-4 h-4" />
+            </div>
+            <div className="text-2xl font-bold text-cyan-400 font-mono">{completedReturns.length}</div>
+            <span className="text-[11px] text-slate-400 font-medium">
+              {completedReturns.length === 1 ? 'Completed Return' : 'Completed Returns'}
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Main Tabs Navigation */}
       <div className="flex items-center justify-between border-b border-slate-800 pb-3 flex-wrap gap-3">
-        <div className="flex items-center gap-1.5 p-1 bg-slate-900 rounded-xl border border-slate-800 text-xs font-semibold">
+        <div className="flex items-center gap-1.5 p-1 bg-slate-900 rounded-xl border border-slate-800 text-xs font-semibold flex-wrap">
           <button
             onClick={() => setActiveTab('all')}
             className={`px-3 py-1.5 rounded-lg transition ${
@@ -180,10 +318,32 @@ export const InventoryView: React.FC = () => {
             <History className="w-3.5 h-3.5" />
             <span>Movement Logs ({stockLogs.length})</span>
           </button>
+          {canViewReturnSummary && (
+            <button
+              onClick={() => setActiveTab('returns')}
+              className={`px-3 py-1.5 rounded-lg transition flex items-center gap-1.5 ${
+                activeTab === 'returns' ? 'bg-cyan-600 text-white shadow' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>Return &amp; Refund ({completedReturns.length})</span>
+            </button>
+          )}
         </div>
 
-        {/* Filter inputs (if not viewing logs) */}
-        {activeTab !== 'logs' && (
+        {/* Filter inputs */}
+        {activeTab === 'returns' && canViewReturnSummary ? (
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              placeholder="Search product, customer, invoice #..."
+              value={returnSearchQuery}
+              onChange={(e) => setReturnSearchQuery(e.target.value)}
+              className="pl-9 pr-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-xs text-white placeholder-slate-400 focus:outline-hidden focus:border-cyan-500 w-56 sm:w-64"
+            />
+          </div>
+        ) : activeTab !== 'logs' ? (
           <div className="flex items-center gap-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
@@ -206,11 +366,116 @@ export const InventoryView: React.FC = () => {
               ))}
             </select>
           </div>
-        )}
+        ) : null}
       </div>
 
       {/* Content depending on active tab */}
-      {activeTab === 'logs' ? (
+      {activeTab === 'returns' && canViewReturnSummary ? (
+        /* Detailed Return & Refund History Panel */
+        <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
+            <div>
+              <h3 className="font-bold text-white text-base flex items-center gap-2">
+                <RotateCcw className="w-4 h-4 text-cyan-400" />
+                <span>Return &amp; Refund History</span>
+              </h3>
+              <p className="text-xs text-slate-400">
+                Completed customer product returns, refund totals, and original invoice references
+              </p>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap text-xs">
+              <div className="px-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-300">
+                Completed Returns:{' '}
+                <span className="font-mono font-bold text-cyan-400">{completedReturns.length}</span>
+              </div>
+              <div className="px-3 py-1.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-300">
+                Total Refunded:{' '}
+                <span className="font-mono font-bold text-rose-400">
+                  {formatCurrency(totalCompletedRefundAmount, currency)}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {filteredReturnHistoryRows.length === 0 ? (
+            <div className="text-center py-12 text-slate-500 text-xs">
+              No return &amp; refund transactions found.
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs text-slate-300">
+                <thead className="bg-slate-800/60 text-slate-400 font-semibold border-b border-slate-800">
+                  <tr>
+                    <th className="py-2.5 px-3">Product Name</th>
+                    <th className="py-2.5 px-3">Return Date and Time</th>
+                    <th className="py-2.5 px-3">Returned Quantity</th>
+                    <th className="py-2.5 px-3">Refund Amount</th>
+                    <th className="py-2.5 px-3">Customer Name</th>
+                    <th className="py-2.5 px-3">Original Invoice Number</th>
+                    <th className="py-2.5 px-3">Refund Status</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {filteredReturnHistoryRows.map((row) => (
+                    <tr key={row.rowKey} className="hover:bg-slate-800/40 transition">
+                      <td className="py-3 px-3">
+                        <div className="font-semibold text-white">{row.productName}</div>
+                        <div className="text-[10px] font-mono text-slate-400">{row.returnNumber}</div>
+                      </td>
+                      <td className="py-3 px-3 text-slate-300 whitespace-nowrap">
+                        {new Date(row.returnDate).toLocaleString([], {
+                          dateStyle: 'medium',
+                          timeStyle: 'short',
+                        })}
+                      </td>
+                      <td className="py-3 px-3">
+                        <span className="font-mono font-semibold text-white">{row.quantity}</span>
+                        {typeof row.restockStock === 'boolean' && (
+                          <span
+                            className={`ml-2 text-[9px] px-1.5 py-0.5 rounded ${
+                              row.restockStock
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : 'bg-rose-500/15 text-rose-400'
+                            }`}
+                          >
+                            {row.restockStock ? 'Restocked' : 'Scrapped'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-3 px-3 font-mono font-bold text-rose-400">
+                        {formatCurrency(row.refundAmount, currency)}
+                      </td>
+                      <td className="py-3 px-3 font-medium text-white">
+                        {row.customerName}
+                      </td>
+                      <td className="py-3 px-3 font-mono text-indigo-300">
+                        {row.saleNumber}
+                      </td>
+                      <td className="py-3 px-3">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase border ${
+                            row.refundStatus === 'completed'
+                              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                              : row.refundStatus === 'failed'
+                              ? 'bg-rose-500/10 text-rose-400 border-rose-500/20'
+                              : 'bg-amber-500/10 text-amber-400 border-amber-500/20'
+                          }`}
+                        >
+                          {row.refundStatus === 'completed'
+                            ? 'Completed'
+                            : row.refundStatus === 'failed'
+                            ? 'Failed'
+                            : 'Cancelled'}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      ) : activeTab === 'logs' ? (
         /* Stock Movement Audit Log Table */
         <div className="p-5 rounded-2xl bg-slate-900 border border-slate-800">
           <div className="flex items-center justify-between mb-4">
@@ -299,6 +564,7 @@ export const InventoryView: React.FC = () => {
                     <th className="py-2.5 px-3">Price (₹)</th>
                     <th className="py-2.5 px-3">Selling Price (₹)</th>
                     <th className="py-2.5 px-3">Stock Quantity</th>
+                    <th className="py-2.5 px-3">Last Return Date</th>
                     {rolePerm.canAdjustStock && (
                       <th className="py-2.5 px-3 text-right">Actions</th>
                     )}
@@ -308,6 +574,8 @@ export const InventoryView: React.FC = () => {
                   {displayedProducts.map((p) => {
                     const isOut = p.stock === 0;
                     const isLow = !isOut && p.stock <= p.minStockAlert;
+                    const productReturns = p.returnHistory || [];
+                    const lastReturnDate = p.lastReturnDate || productReturns[0]?.returnDate;
 
                     return (
                       <tr key={p.id} className="hover:bg-slate-800/40 transition">
@@ -339,6 +607,32 @@ export const InventoryView: React.FC = () => {
                             {p.stock}
                           </span>
                         </td>
+                        <td className="py-3 px-3">
+                          {lastReturnDate ? (
+                            <div className="space-y-1">
+                              <div className="text-amber-300 font-medium whitespace-nowrap">
+                                {new Date(lastReturnDate).toLocaleString([], {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short'
+                                })}
+                              </div>
+                              {productReturns.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedProductForReturns(p)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 hover:bg-amber-500/20 text-amber-400 border border-amber-500/25 text-[10px] font-semibold transition"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>
+                                    Return History ({productReturns.length})
+                                  </span>
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
+                        </td>
                         {rolePerm.canAdjustStock && (
                           <td className="py-3 px-3 text-right">
                             <button
@@ -366,6 +660,92 @@ export const InventoryView: React.FC = () => {
           product={selectedProductForAdjust}
           onClose={() => setSelectedProductForAdjust(null)}
         />
+      )}
+
+      {/* Product Return History Modal */}
+      {selectedProductForReturns && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs">
+          <div className="relative w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl overflow-hidden text-slate-100 max-h-[85vh] flex flex-col">
+            <div className="flex items-center justify-between p-4 border-b border-slate-800 bg-slate-800/40">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                  <RotateCcw className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="font-bold text-white text-sm truncate">
+                    Return History — {selectedProductForReturns.name}
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    {(selectedProductForReturns.returnHistory || []).length} recorded return(s)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedProductForReturns(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+                aria-label="Close return history"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto">
+              {(selectedProductForReturns.returnHistory || []).length === 0 ? (
+                <div className="text-center py-8 text-xs text-slate-500">
+                  No return history recorded for this product.
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs text-slate-300">
+                    <thead className="bg-slate-800/60 text-slate-400 font-semibold border-b border-slate-800">
+                      <tr>
+                        <th className="py-2.5 px-3">Product Name</th>
+                        <th className="py-2.5 px-3">Return #</th>
+                        <th className="py-2.5 px-3">Quantity Returned</th>
+                        <th className="py-2.5 px-3">Return Date</th>
+                        <th className="py-2.5 px-3 text-right">Refund Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800">
+                      {(selectedProductForReturns.returnHistory || []).map((entry, idx) => (
+                        <tr key={`${entry.returnId}-${idx}`} className="hover:bg-slate-800/40 transition">
+                          <td className="py-2.5 px-3 font-semibold text-white">
+                            {entry.productName || selectedProductForReturns.name}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono text-amber-400">
+                            {entry.returnNumber}
+                          </td>
+                          <td className="py-2.5 px-3 font-mono font-semibold text-white">
+                            {entry.quantity}
+                            <span
+                              className={`ml-2 text-[9px] px-1.5 py-0.5 rounded ${
+                                entry.restockStock
+                                  ? 'bg-emerald-500/15 text-emerald-400'
+                                  : 'bg-rose-500/15 text-rose-400'
+                              }`}
+                            >
+                              {entry.restockStock ? 'Restocked' : 'Scrapped'}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-300 whitespace-nowrap">
+                            {new Date(entry.returnDate).toLocaleString([], {
+                              dateStyle: 'medium',
+                              timeStyle: 'short'
+                            })}
+                          </td>
+                          <td className="py-2.5 px-3 text-right font-mono font-bold text-rose-400">
+                            {formatCurrency(entry.refundAmount, currency)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

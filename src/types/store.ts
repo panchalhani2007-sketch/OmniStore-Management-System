@@ -24,6 +24,16 @@ export interface Category {
   updatedAt?: string;
 }
 
+export interface ProductReturnRecord {
+  returnId: string;
+  returnNumber: string;
+  productName: string;
+  quantity: number;
+  refundAmount: number;
+  returnDate: string;
+  restockStock: boolean;
+}
+
 export interface Product {
   id: string;
   name: string;
@@ -38,6 +48,8 @@ export interface Product {
   unit: string;
   description?: string;
   imageUrl?: string;
+  lastReturnDate?: string;
+  returnHistory?: ProductReturnRecord[];
   status: 'active' | 'archived';
   createdAt: string;
   updatedAt: string;
@@ -110,6 +122,7 @@ export interface Return {
   totalRefund: number;
   reason: string;
   processedBy: string;
+  refundStatus?: 'completed' | 'failed' | 'cancelled';
   createdAt: string;
 }
 

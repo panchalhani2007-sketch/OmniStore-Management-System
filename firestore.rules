@@ -301,13 +301,34 @@ service cloud.firestore {
       allow delete: if isValidId(userId) && isAuthorizedAdmin() && !isOwner(userId);
     }
 
-    // Products collection: Admin & Manager can create/update; Billing Staff updates only stock on checkout/return
+    // Products collection: Admin & Manager can create/update; Billing Staff updates stock on checkout and atomic return metadata on return
     match /products/{productId} {
       allow read: if isActiveUser();
       allow create: if isAuthorizedAdmin() || isManagerRole();
       allow update: if isAuthorizedAdmin() || isManagerRole() || (
-        isBillingStaff() &&
-        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt'])
+        isBillingStaff() && (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'updatedAt']) ||
+          (
+            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'lastReturnDate', 'returnHistory', 'updatedAt']) &&
+            request.resource.data.stock is number &&
+            request.resource.data.stock >= resource.data.stock &&
+            request.resource.data.lastReturnDate is string &&
+            request.resource.data.lastReturnDate.size() > 0 &&
+            request.resource.data.lastReturnDate.size() <= 64 &&
+            request.resource.data.returnHistory is list &&
+            request.resource.data.returnHistory.size() > 0 &&
+            request.resource.data.returnHistory.size() <= 100 &&
+            request.resource.data.returnHistory[0] is map &&
+            request.resource.data.returnHistory[0].returnId is string &&
+            request.resource.data.returnHistory[0].returnId.size() > 0 &&
+            request.resource.data.returnHistory[0].returnId.size() <= 128 &&
+            request.resource.data.returnHistory[0].productName is string &&
+            request.resource.data.returnHistory[0].quantity is number &&
+            request.resource.data.returnHistory[0].refundAmount is number &&
+            request.resource.data.returnHistory[0].returnDate is string &&
+            existsAfter(/databases/$(database)/documents/returns/$(request.resource.data.returnHistory[0].returnId))
+          )
+        )
       );
       allow delete: if isAuthorizedAdmin();
     }

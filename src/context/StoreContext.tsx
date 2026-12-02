@@ -17,6 +17,7 @@ import { auth, db } from '../firebase/config';
 import { useAuth } from './AuthContext';
 import { 
   Product, 
+  ProductReturnRecord,
   Category, 
   Customer, 
   Sale, 
@@ -560,50 +561,145 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
-  // Return Processing
+  // Return Processing (Atomic transaction: records return, stock adjustment, lastReturnDate, and returnHistory)
   const processReturn = async (returnData: Omit<Return, 'id' | 'createdAt' | 'items'>, items: ReturnItem[]) => {
+    if (!items || items.length === 0) {
+      throw new Error('At least one product is required to process a return.');
+    }
+    for (const item of items) {
+      if (!item.productId || item.quantity <= 0 || !Number.isFinite(item.quantity)) {
+        throw new Error(`Invalid return quantity for "${item.productName || 'product'}".`);
+      }
+      if (item.refundUnitPrice < 0 || !Number.isFinite(item.refundUnitPrice)) {
+        throw new Error(`Invalid refund amount for "${item.productName || 'product'}".`);
+      }
+    }
+
     try {
-      const batch = writeBatch(db);
       const now = new Date().toISOString();
-
       const returnRef = doc(collection(db, 'returns'));
-      batch.set(returnRef, {
-        ...returnData,
-        items,
-        createdAt: now
-      });
 
-      for (const item of items) {
-        if (item.restockStock) {
-          const prod = products.find(p => p.id === item.productId);
-          const prevStock = prod ? prod.stock : 0;
-          const newStock = prevStock + item.quantity;
+      await runTransaction(db, async (transaction) => {
+        // 1. Read all unique product documents before writes (Firestore transaction rule)
+        const uniqueProductIds = Array.from(new Set(items.map((item) => item.productId)));
+        const productSnapshots = await Promise.all(
+          uniqueProductIds.map((id) => transaction.get(doc(db, 'products', id)))
+        );
 
-          const prodRef = doc(db, 'products', item.productId);
-          batch.update(prodRef, {
-            stock: newStock,
-            updatedAt: now
-          });
+        const prodStateMap = new Map<
+          string,
+          {
+            currentStock: number;
+            existingHistory: ProductReturnRecord[];
+            productName: string;
+          }
+        >();
 
-          const logRef = doc(collection(db, 'stock_logs'));
-          batch.set(logRef, {
-            productId: item.productId,
-            productName: item.productName,
-            previousStock: prevStock,
-            change: item.quantity,
-            newStock,
-            reason: `Return Restock ${returnData.returnNumber}`,
-            type: 'return',
-            referenceId: returnRef.id,
-            createdBy: returnData.processedBy,
-            createdAt: now
+        for (let i = 0; i < uniqueProductIds.length; i++) {
+          const id = uniqueProductIds[i];
+          const snap = productSnapshots[i];
+          if (!snap.exists()) {
+            const missingItem = items.find((it) => it.productId === id);
+            throw new Error(
+              `Product "${missingItem?.productName || id}" no longer exists in inventory.`
+            );
+          }
+          const data = snap.data();
+          const existingHistory = Array.isArray(data.returnHistory)
+            ? (data.returnHistory as ProductReturnRecord[])
+            : [];
+          prodStateMap.set(id, {
+            currentStock: Number(data.stock ?? 0),
+            existingHistory,
+            productName: String(data.name || '')
           });
         }
-      }
 
-      await batch.commit();
+        // 2. Create the return record
+        transaction.set(returnRef, {
+          ...returnData,
+          refundStatus: returnData.refundStatus || 'completed',
+          items,
+          createdAt: now
+        });
+
+        // 3. Accumulate stock updates, lastReturnDate, returnHistory, and stock logs per product
+        const productWriteMap = new Map<
+          string,
+          {
+            stock: number;
+            lastReturnDate: string;
+            returnHistory: ProductReturnRecord[];
+          }
+        >();
+
+        for (const item of items) {
+          const baseState = prodStateMap.get(item.productId)!;
+          const pending = productWriteMap.get(item.productId) || {
+            stock: baseState.currentStock,
+            lastReturnDate: now,
+            returnHistory: [...baseState.existingHistory]
+          };
+
+          const prevStock = pending.stock;
+          const nextStock = item.restockStock ? prevStock + item.quantity : prevStock;
+
+          const historyEntry: ProductReturnRecord = {
+            returnId: returnRef.id,
+            returnNumber: returnData.returnNumber,
+            productName: item.productName || baseState.productName,
+            quantity: item.quantity,
+            refundAmount: Number((item.quantity * item.refundUnitPrice).toFixed(2)),
+            returnDate: now,
+            restockStock: item.restockStock
+          };
+
+          const updatedHistory = [historyEntry, ...pending.returnHistory].slice(0, 100);
+
+          productWriteMap.set(item.productId, {
+            stock: nextStock,
+            lastReturnDate: now,
+            returnHistory: updatedHistory
+          });
+
+          if (item.restockStock) {
+            const logRef = doc(collection(db, 'stock_logs'));
+            transaction.set(logRef, {
+              productId: item.productId,
+              productName: item.productName || baseState.productName,
+              previousStock: prevStock,
+              change: item.quantity,
+              newStock: nextStock,
+              reason: `Return Restock ${returnData.returnNumber}`,
+              type: 'return',
+              referenceId: returnRef.id,
+              createdBy: returnData.processedBy,
+              createdAt: now
+            });
+          }
+        }
+
+        // 4. Atomically update each affected product (stock, lastReturnDate, returnHistory)
+        for (const [productId, updatePayload] of productWriteMap.entries()) {
+          transaction.update(doc(db, 'products', productId), {
+            stock: updatePayload.stock,
+            lastReturnDate: updatePayload.lastReturnDate,
+            returnHistory: updatePayload.returnHistory,
+            updatedAt: now
+          });
+        }
+      });
+
       return returnRef.id;
     } catch (err) {
+      if (
+        err instanceof Error &&
+        (err.message.startsWith('Product "') ||
+          err.message.startsWith('Invalid return') ||
+          err.message.startsWith('At least one'))
+      ) {
+        throw err;
+      }
       handleFirestoreError(err, OperationType.WRITE, 'returns');
     }
   };

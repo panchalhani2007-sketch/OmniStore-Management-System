@@ -77,8 +77,12 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({ initialSale }) => {
 
   const totalRefund = returnItems.reduce((acc, item) => acc + (item.quantity * item.refundUnitPrice), 0);
 
+  const submitLockRef = React.useRef(false);
+
   const handleSubmitReturn = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitLockRef.current || isSubmitting) return;
+
     const activeItems = returnItems.filter(i => i.quantity > 0);
     if (activeItems.length === 0) {
       setError('Please select at least 1 item to return.');
@@ -86,6 +90,7 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({ initialSale }) => {
     }
 
     try {
+      submitLockRef.current = true;
       setIsSubmitting(true);
       setError(null);
 
@@ -98,6 +103,7 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({ initialSale }) => {
         customerName: selectedSale?.customerName || 'Walk-in',
         totalRefund,
         reason,
+        refundStatus: 'completed',
         processedBy: profile?.name || user?.displayName || user?.email || 'Staff'
       }, activeItems);
 
@@ -105,6 +111,7 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({ initialSale }) => {
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Failed to process return');
     } finally {
+      submitLockRef.current = false;
       setIsSubmitting(false);
     }
   };
@@ -181,7 +188,10 @@ export const ReturnsView: React.FC<ReturnsViewProps> = ({ initialSale }) => {
                       {ret.returnNumber}
                     </td>
                     <td className="py-3 px-3 text-slate-400 whitespace-nowrap">
-                      {new Date(ret.createdAt).toLocaleDateString()}
+                      {new Date(ret.createdAt).toLocaleString([], {
+                        dateStyle: 'short',
+                        timeStyle: 'short'
+                      })}
                     </td>
                     <td className="py-3 px-3 font-mono text-indigo-300">
                       {ret.saleNumber}

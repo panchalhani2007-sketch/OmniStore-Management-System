@@ -85,6 +85,8 @@
         "unit": { "type": "string" },
         "description": { "type": "string" },
         "imageUrl": { "type": "string" },
+        "lastReturnDate": { "type": "string" },
+        "returnHistory": { "type": "array" },
         "status": { "type": "string", "enum": ["active", "archived"] },
         "createdAt": { "type": "string" },
         "updatedAt": { "type": "string" }
@@ -173,6 +175,7 @@
         "totalRefund": { "type": "number" },
         "reason": { "type": "string" },
         "processedBy": { "type": "string" },
+        "refundStatus": { "type": "string", "enum": ["completed", "failed", "cancelled"] },
         "createdAt": { "type": "string" }
       },
       "required": ["returnNumber", "totalRefund", "reason"]
